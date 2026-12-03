@@ -5,12 +5,14 @@
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -73,7 +75,7 @@ def _resolve_explicit_executable(value, source_label, base_dir=None):
         sys.exit(f"[ERROR] {source_label} 必须是字符串：{value!r}")
     raw = value.strip()
     if not raw:
-        return None
+        sys.exit(f"[ERROR] {source_label} 不能为空或纯空白；如需回退 PATH 请省略该项或设为 null")
     if re.match(r"^[A-Za-z]:(?![\\/])", raw):
         sys.exit(f"[ERROR] {source_label} 包含歧义的 Windows 盘符相对路径：{raw}")
 
@@ -93,19 +95,20 @@ def _resolve_explicit_executable(value, source_label, base_dir=None):
 
 
 def resolve_ffmpeg(config, config_path=None, cli_ffmpeg=None):
-    explicit_candidates = [
-        ("参数 --ffmpeg", cli_ffmpeg, None),
-        ("环境变量 VIDEO_ANALYZER_FFMPEG", os.environ.get("VIDEO_ANALYZER_FFMPEG", ""), None),
-        ("环境变量 FFMPEG_PATH", os.environ.get("FFMPEG_PATH", ""), None),
-    ]
-    if "ffmpeg_path" in config and config["ffmpeg_path"] not in (None, ""):
-        label = f"配置文件 {config_path} 的 {SKILL_NAME}.ffmpeg_path" if config_path else f"配置项 {SKILL_NAME}.ffmpeg_path"
-        explicit_candidates.append((label, config["ffmpeg_path"], config_path.parent if config_path else None))
+    if cli_ffmpeg is not None:
+        return _resolve_explicit_executable(cli_ffmpeg, "参数 --ffmpeg")
 
-    for source_label, value, base_dir in explicit_candidates:
-        if value is None or (isinstance(value, str) and not value.strip()):
-            continue
-        return _resolve_explicit_executable(value, source_label, base_dir=base_dir)
+    for env_key in ("VIDEO_ANALYZER_FFMPEG", "FFMPEG_PATH"):
+        if env_key in os.environ and os.environ[env_key] != "":
+            return _resolve_explicit_executable(os.environ[env_key], f"环境变量 {env_key}")
+
+    if "ffmpeg_path" in config and config["ffmpeg_path"] is not None:
+        label = f"配置文件 {config_path} 的 {SKILL_NAME}.ffmpeg_path" if config_path else f"配置项 {SKILL_NAME}.ffmpeg_path"
+        return _resolve_explicit_executable(
+            config["ffmpeg_path"],
+            label,
+            base_dir=config_path.parent if config_path else None,
+        )
 
     found = shutil.which("ffmpeg")
     if found:
@@ -188,14 +191,43 @@ def fmt_time(seconds):
     return f"{h:02d}:{m:02d}:{s:06.3f}"
 
 
+def format_fps_filter(fps):
+    formatted = f"{fps:.10f}".rstrip("0").rstrip(".")
+    return formatted if formatted and formatted != "0" else "0.000001"
+
+
+def publish_frames_dir(tmp_dir, frames_dir):
+    """带回滚保护替换 frames/：先将旧目录移至备份，再发布新目录，失败时恢复旧目录。"""
+    backup_dir = None
+    if frames_dir.exists():
+        backup_dir = frames_dir.parent / f"frames_bak_{uuid.uuid4().hex[:8]}"
+        try:
+            frames_dir.rename(backup_dir)
+        except OSError as e:
+            sys.exit(f"[ERROR] 无法备份旧帧目录 {frames_dir}（可能正被占用），已保留原目录：{e}")
+    try:
+        tmp_dir.rename(frames_dir)
+    except OSError as e:
+        if backup_dir is not None and backup_dir.exists():
+            try:
+                backup_dir.rename(frames_dir)
+            except OSError as restore_err:
+                sys.exit(
+                    f"[ERROR] 发布新帧目录失败（{e}），且恢复旧目录失败（{restore_err}）；旧帧备份位于：{backup_dir}"
+                )
+        sys.exit(f"[ERROR] 发布新帧目录失败，已恢复旧帧目录：{e}")
+    if backup_dir is not None and backup_dir.exists():
+        shutil.rmtree(backup_dir, ignore_errors=True)
+
+
 def extract_frames(ffmpeg, video_path, output_dir, fps, max_frames, timeout=180):
-    """在独立临时目录提帧，校验 ffmpeg 返回码与产物后再替换发布到 frames/。"""
+    """在独立临时目录提帧，校验 ffmpeg 返回码与产物后再带回滚保护替换发布到 frames/。"""
     output_dir.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(tempfile.mkdtemp(prefix="frames_tmp_", dir=str(output_dir)))
     try:
         cmd = [
             ffmpeg, "-hide_banner", "-i", str(video_path),
-            "-vf", f"fps={fps:.4f},showinfo",
+            "-vf", f"fps={format_fps_filter(fps)},showinfo",
         ]
         if max_frames > 0:
             cmd += ["-frames:v", str(max_frames)]
@@ -225,9 +257,7 @@ def extract_frames(ffmpeg, video_path, output_dir, fps, max_frames, timeout=180)
             sys.exit("[ERROR] ffmpeg 未生成任何帧图像，请检查视频流或提取参数")
 
         frames_dir = output_dir / "frames"
-        if frames_dir.exists():
-            shutil.rmtree(frames_dir)
-        tmp_dir.rename(frames_dir)
+        publish_frames_dir(tmp_dir, frames_dir)
         tmp_dir = None
 
         final_files = sorted(frames_dir.glob("frame_*.jpg"))
@@ -259,8 +289,8 @@ def positive_float(value):
         num = float(value)
     except ValueError:
         raise argparse.ArgumentTypeError(f"无效的帧率值: {value}")
-    if num <= 0:
-        raise argparse.ArgumentTypeError("帧率必须大于 0")
+    if not math.isfinite(num) or num <= 0:
+        raise argparse.ArgumentTypeError("帧率必须是大于 0 的有限数值")
     return num
 
 

@@ -27,7 +27,7 @@ FLAT_ANKI_KEYS = set(REQUIRED_CONFIG_KEYS) | {"draft_dir", "weak_dir", "auto_syn
 FRONTMATTER_RE = re.compile(r"\A(?:\ufeff)?---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.S)
 CARD_HEADING_RE = re.compile(r"^##\s+(.+?)\s*$")
 FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
-INLINE_TOKEN_RE = re.compile(r"`([^`]+)`|\*\*([^*]+)\*\*")
+INLINE_TOKEN_RE = re.compile(r"(?P<ticks>`+)(?P<code>.+?)(?P=ticks)|\*\*(?P<bold>[^*]+)\*\*")
 TEMPLATE_FIELD_RE = re.compile(r"\{\{(cloze:)?(FIELD0|FIELD1)\}\}")
 CLOZE_MARK = "{{c"
 
@@ -235,9 +235,12 @@ def inline_html(text):
     escaped = html.escape(text, quote=False)
 
     def _replace(match):
-        if match.group(1) is not None:
-            return f"<code>{match.group(1)}</code>"
-        return f"<b>{match.group(2)}</b>"
+        code = match.group("code")
+        if code is not None:
+            if len(code) >= 2 and code.startswith(" ") and code.endswith(" ") and code.strip():
+                code = code[1:-1]
+            return f"<code>{code}</code>"
+        return f"<b>{match.group('bold')}</b>"
 
     return INLINE_TOKEN_RE.sub(_replace, escaped)
 
@@ -298,12 +301,13 @@ def second_field(fields):
     return ordered[1]["value"] if len(ordered) > 1 else ""
 
 
-def is_cloze_templates(model_templates):
+def extract_cloze_fields(model_templates):
+    bound = []
     for tpl in model_templates.values():
         front = tpl.get("Front", "") if isinstance(tpl, dict) else ""
-        if "{{cloze:" in front:
-            return True
-    return False
+        for expr in re.findall(r"\{\{[^}]*cloze:([^}]+)\}\}", front):
+            bound.append(expr.split(":")[-1].strip())
+    return bound
 
 
 def cmd_check(config, args):
@@ -346,7 +350,8 @@ def validate_existing_model(config, kind, name):
     existing_templates = invoke(config, "modelTemplates", modelName=name)
     if not existing_templates:
         raise AnkiError(f"笔记类型 {name} 没有可用模板")
-    looks_cloze = is_cloze_templates(existing_templates)
+    cloze_fields = extract_cloze_fields(existing_templates)
+    looks_cloze = bool(cloze_fields)
     expect_cloze = kind == "cloze"
     if looks_cloze != expect_cloze:
         actual_type = "填空(Cloze)" if looks_cloze else "普通问答(Basic)"
@@ -354,17 +359,31 @@ def validate_existing_model(config, kind, name):
         raise AnkiError(
             f"笔记类型 {name} 的实际类型为 {actual_type}，与配置的 {kind}_model（预期 {expected_type}）不匹配，已中止以防覆盖"
         )
+    if expect_cloze and any(field != fields[0] for field in cloze_fields):
+        raise AnkiError(
+            f"笔记类型 {name} 的现有填空模板绑定字段为 {cloze_fields}，"
+            f"与第 1 个字段 {fields[0]!r} 不一致，已中止以防改绑错误字段"
+        )
     return fields, existing_templates
 
 
 def cmd_setup(config, args):
     css = (TEMPLATES_DIR / "card.css").read_text(encoding="utf-8")
     existing = invoke(config, "modelNames")
+
+    # 预检所有目标笔记类型后再执行任何写操作，避免部分更新
+    plan = []
     for kind in ("basic", "cloze"):
         name = config[f"{kind}_model"]
         if name in existing:
             fields, existing_templates = validate_existing_model(config, kind, name)
             template_name = next(iter(existing_templates))
+            plan.append(("existing", kind, name, fields, template_name))
+        else:
+            plan.append(("create", kind, name, MODEL_FIELDS[kind], MODEL_TEMPLATE_NAMES[kind]))
+
+    for mode, kind, name, fields, template_name in plan:
+        if mode == "existing":
             if not args.update:
                 print(
                     f"[INFO] 笔记类型已存在并校验通过：{name}（字段：{fields[0]} / {fields[1]}，模板：{template_name}）；"
@@ -380,7 +399,6 @@ def cmd_setup(config, args):
                 raise AnkiError(f"模板已更新，但样式更新失败（{name}）：{e}。请修复后重新运行 setup --update")
             print(f"[INFO] 已更新笔记类型模板与样式：{name}")
         else:
-            fields = MODEL_FIELDS[kind]
             invoke(
                 config,
                 "createModel",
@@ -389,7 +407,7 @@ def cmd_setup(config, args):
                 css=css,
                 isCloze=kind == "cloze",
                 cardTemplates=[{
-                    "Name": MODEL_TEMPLATE_NAMES[kind],
+                    "Name": template_name,
                     "Front": render_template(kind, "front", fields),
                     "Back": render_template(kind, "back", fields),
                 }],
