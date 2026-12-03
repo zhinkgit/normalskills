@@ -32,7 +32,7 @@ python "<SKILL_DIR>/scripts/extract.py" "<视频路径>" [--fps N] [--max-frames
 - `<SKILL_DIR>` 是本 `SKILL.md` 所在目录的绝对路径
 - 默认最多提取 60 帧（`--max-frames 60` 同时作为硬上限，防止长视频爆帧）；需要更多帧时显式调大 `--max-frames` 或设为 `0`（不限）
 - 如果关心快速变化的内容（如数字跳变），用 `--fps` 指定更高帧率（如 `--fps 5`），必要时配合增大 `--max-frames`
-- 每次提帧在独立临时目录完成后再原子替换 `frames/`，校验 `ffmpeg` 退出码，避免旧帧混入
+- 每次提帧输出到独立目录，校验 `ffmpeg` 退出码后通过 `frames_manifest.json` 单步原子发布，发布成功后再清理旧帧目录，杜绝旧帧混入或发布中断导致清单失步
 - 脚本输出 `MANIFEST=<路径>` 一行，以及完整帧列表
 
 ### 第三步：逐帧视觉分析

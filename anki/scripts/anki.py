@@ -237,6 +237,7 @@ def mark_pushed(path, text):
 
 def inline_html(text):
     escaped = html.escape(text, quote=False)
+    placeholders = []
     out = []
     pos = 0
     length = len(escaped)
@@ -244,11 +245,11 @@ def inline_html(text):
     while pos < length:
         tick_start = escaped.find("`", pos)
         if tick_start == -1:
-            out.append(BOLD_RE.sub(r"<b>\1</b>", escaped[pos:]))
+            out.append(escaped[pos:])
             break
 
         if tick_start > pos:
-            out.append(BOLD_RE.sub(r"<b>\1</b>", escaped[pos:tick_start]))
+            out.append(escaped[pos:tick_start])
 
         tick_end = tick_start
         while tick_end < length and escaped[tick_end] == "`":
@@ -278,10 +279,15 @@ def inline_html(text):
             code = escaped[tick_end:close_start]
             if len(code) >= 2 and code.startswith(" ") and code.endswith(" ") and code.strip():
                 code = code[1:-1]
-            out.append(f"<code>{code}</code>")
+            token = f"\x00ANKICODE{len(placeholders)}\x00"
+            placeholders.append((token, f"<code>{code}</code>"))
+            out.append(token)
             pos = close_end
 
-    return "".join(out)
+    rendered = BOLD_RE.sub(r"<b>\1</b>", "".join(out))
+    for token, replacement in placeholders:
+        rendered = rendered.replace(token, replacement)
+    return rendered
 
 
 def markdown_to_html(text):

@@ -34,8 +34,8 @@ video-analyzer/
 <视频所在目录>/
 └── video-analyzer/
     └── <视频名>/
-        ├── frames/              # 本次提取的帧图像（每次成功提帧原子替换）
-        └── frames_manifest.json # 帧列表（含采样时间戳）
+        ├── frames_<run>/        # 本次提取的独立帧目录（清单原子发布后清理旧目录）
+        └── frames_manifest.json # 帧列表（含采样时间戳，单步原子替换）
 ```
 
 ## extract.py 参数
