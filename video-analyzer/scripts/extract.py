@@ -199,75 +199,101 @@ def format_fps_filter(fps):
     return text
 
 
-def cleanup_old_frame_dirs(output_dir, keep_dir):
-    """在清单原子发布成功后，尽力清理旧版 frames / frames_* 目录。"""
-    for child in output_dir.iterdir():
-        if child == keep_dir or not child.is_dir():
-            continue
-        if child.name == "frames" or child.name.startswith("frames_"):
-            shutil.rmtree(child, ignore_errors=True)
-
-
-def extract_frames(ffmpeg, video_path, output_dir, fps, max_frames, timeout=180):
-    """在独立不可变目录提帧并校验 ffmpeg 返回码；调用方在清单原子发布后再清理旧目录。"""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    run_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
-    run_dir = Path(tempfile.mkdtemp(prefix=f"frames_{run_id}_", dir=str(output_dir)))
-    succeeded = False
+def _same_path(a, b):
     try:
-        cmd = [
-            ffmpeg, "-hide_banner", "-i", str(video_path),
-            "-vf", f"fps={format_fps_filter(fps)},showinfo",
-        ]
-        if max_frames > 0:
-            cmd += ["-frames:v", str(max_frames)]
-        cmd += [
-            "-q:v", "2",
-            str(run_dir / "frame_%04d.jpg"),
-            "-y",
-        ]
-        try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            sys.exit(f"[ERROR] ffmpeg 提帧超时（>{timeout}s），请增大 --timeout 或降低 --fps / --max-frames")
+        return Path(a).resolve() == Path(b).resolve()
+    except OSError:
+        return str(a) == str(b)
 
-        if result.returncode != 0:
-            err_tail = "\n".join(result.stderr.strip().splitlines()[-10:])
-            sys.exit(f"[ERROR] ffmpeg 提帧失败（退出码 {result.returncode}）：\n{err_tail}")
 
-        timestamps = []
-        for line in result.stderr.splitlines():
-            if "pts_time" in line and "showinfo" in line:
-                m = re.search(r"pts_time:([\d.]+)", line)
-                if m:
-                    timestamps.append(float(m.group(1)))
+def manifest_active_frames_dir(manifest_path):
+    """读取当前已发布清单指向的帧目录；读取失败或不存在返回 None。"""
+    if not manifest_path.is_file():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        active = data.get("frames_dir")
+        return Path(active) if isinstance(active, str) and active else None
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return None
 
-        final_files = sorted(run_dir.glob("frame_*.jpg"))
-        if not final_files:
-            sys.exit("[ERROR] ffmpeg 未生成任何帧图像，请检查视频流或提取参数")
 
-        if len(timestamps) != len(final_files):
-            print(
-                f"[WARN] showinfo 时间戳数量（{len(timestamps)}）与生成帧数（{len(final_files)}）不一致，"
-                "缺失项将按采样帧率估算",
-                file=sys.stderr,
-            )
+def manifest_references_dir(manifest_path, target_dir):
+    active = manifest_active_frames_dir(manifest_path)
+    return active is not None and _same_path(active, target_dir)
 
-        frames = []
-        for i, f in enumerate(final_files):
-            ts = timestamps[i] if i < len(timestamps) else i / fps
-            frames.append({
-                "index": i + 1,
-                "file": str(f),
-                "timestamp": round(ts, 3),
-                "timestamp_str": fmt_time(ts),
-                "timestamp_estimated": i >= len(timestamps),
-            })
-        succeeded = True
-        return frames, run_dir
-    finally:
-        if not succeeded and run_dir.exists():
-            shutil.rmtree(run_dir, ignore_errors=True)
+
+def list_frame_dirs(output_dir):
+    if not output_dir.is_dir():
+        return set()
+    return {
+        child
+        for child in output_dir.iterdir()
+        if child.is_dir() and (child.name == "frames" or child.name.startswith("frames_"))
+    }
+
+
+def cleanup_old_frame_dirs(candidates, keep_dir, manifest_path):
+    """仅清理本次运行前已存在、且既非本次目录也未被当前清单引用的旧帧目录。"""
+    for candidate in candidates:
+        if _same_path(candidate, keep_dir) or not candidate.is_dir():
+            continue
+        if manifest_references_dir(manifest_path, candidate):
+            continue
+        shutil.rmtree(candidate, ignore_errors=True)
+
+
+def extract_frames(ffmpeg, video_path, run_dir, fps, max_frames, timeout=180):
+    """在调用方预先创建的独立不可变目录中提帧并校验 ffmpeg 返回码。"""
+    cmd = [
+        ffmpeg, "-hide_banner", "-i", str(video_path),
+        "-vf", f"fps={format_fps_filter(fps)},showinfo",
+    ]
+    if max_frames > 0:
+        cmd += ["-frames:v", str(max_frames)]
+    cmd += [
+        "-q:v", "2",
+        str(run_dir / "frame_%04d.jpg"),
+        "-y",
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        sys.exit(f"[ERROR] ffmpeg 提帧超时（>{timeout}s），请增大 --timeout 或降低 --fps / --max-frames")
+
+    if result.returncode != 0:
+        err_tail = "\n".join(result.stderr.strip().splitlines()[-10:])
+        sys.exit(f"[ERROR] ffmpeg 提帧失败（退出码 {result.returncode}）：\n{err_tail}")
+
+    timestamps = []
+    for line in result.stderr.splitlines():
+        if "pts_time" in line and "showinfo" in line:
+            m = re.search(r"pts_time:([\d.]+)", line)
+            if m:
+                timestamps.append(float(m.group(1)))
+
+    final_files = sorted(run_dir.glob("frame_*.jpg"))
+    if not final_files:
+        sys.exit("[ERROR] ffmpeg 未生成任何帧图像，请检查视频流或提取参数")
+
+    if len(timestamps) != len(final_files):
+        print(
+            f"[WARN] showinfo 时间戳数量（{len(timestamps)}）与生成帧数（{len(final_files)}）不一致，"
+            "缺失项将按采样帧率估算",
+            file=sys.stderr,
+        )
+
+    frames = []
+    for i, f in enumerate(final_files):
+        ts = timestamps[i] if i < len(timestamps) else i / fps
+        frames.append({
+            "index": i + 1,
+            "file": str(f),
+            "timestamp": round(ts, 3),
+            "timestamp_str": fmt_time(ts),
+            "timestamp_estimated": i >= len(timestamps),
+        })
+    return frames
 
 
 def positive_float(value):
@@ -350,37 +376,42 @@ def main():
         est = args.max_frames
     print(f"[INFO] 提取帧率: {fps}fps  上限: {args.max_frames or '无限制'}  预计: {est} 张  输出: {output_dir}")
 
-    frames, run_dir = extract_frames(ffmpeg, video_path, output_dir, fps, args.max_frames, timeout=args.timeout)
-    print(f"[INFO] 提取完成: {len(frames)} 张帧")
-
-    manifest = {
-        "extracted_at": datetime.now().isoformat(timespec="seconds"),
-        "video": {"path": str(video_path), "name": video_path.name, **video_info},
-        "extract_fps": fps,
-        "max_frames": args.max_frames,
-        "timestamp_mode": "resampled_fps_showinfo",
-        "output_dir": str(output_dir),
-        "frames_dir": str(run_dir),
-        "frame_count": len(frames),
-        "frames": frames,
-    }
+    output_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = output_dir / "frames_manifest.json"
+    pre_existing_dirs = list_frame_dirs(output_dir)
+    run_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    run_dir = Path(tempfile.mkdtemp(prefix=f"frames_{run_id}_", dir=str(output_dir)))
     tmp_manifest = output_dir / f".frames_manifest.{uuid.uuid4().hex[:8]}.tmp"
-    published = False
+
     try:
-        with open(tmp_manifest, "w", encoding="utf-8") as f:
-            json.dump(manifest, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_manifest, manifest_path)
-        published = True
-    except OSError as e:
-        sys.exit(f"[ERROR] 原子发布清单 {manifest_path} 失败，已保留上一版清单与帧目录：{e}")
+        frames = extract_frames(ffmpeg, video_path, run_dir, fps, args.max_frames, timeout=args.timeout)
+        print(f"[INFO] 提取完成: {len(frames)} 张帧")
+
+        manifest = {
+            "extracted_at": datetime.now().isoformat(timespec="seconds"),
+            "video": {"path": str(video_path), "name": video_path.name, **video_info},
+            "extract_fps": fps,
+            "max_frames": args.max_frames,
+            "timestamp_mode": "resampled_fps_showinfo",
+            "output_dir": str(output_dir),
+            "frames_dir": str(run_dir),
+            "frame_count": len(frames),
+            "frames": frames,
+        }
+        try:
+            with open(tmp_manifest, "w", encoding="utf-8") as f:
+                json.dump(manifest, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_manifest, manifest_path)
+        except OSError as e:
+            sys.exit(f"[ERROR] 原子发布清单 {manifest_path} 失败，已保留上一版清单与帧目录：{e}")
     finally:
         if tmp_manifest.exists():
             tmp_manifest.unlink(missing_ok=True)
-        if not published and run_dir.exists():
+        # 以实际落盘的 frames_manifest.json 为准：仅当本次目录未被当前清单引用时才清理
+        if run_dir.exists() and not manifest_references_dir(manifest_path, run_dir):
             shutil.rmtree(run_dir, ignore_errors=True)
 
-    cleanup_old_frame_dirs(output_dir, run_dir)
+    cleanup_old_frame_dirs(pre_existing_dirs, run_dir, manifest_path)
 
     print(f"\nMANIFEST={manifest_path}")
     print("\n帧列表（index | 采样时间戳 | 文件路径）：")
