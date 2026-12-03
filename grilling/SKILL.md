@@ -1,6 +1,6 @@
 ---
 name: grilling
-description: 通过逐轮追问审视方案、设计或计划，按决策依赖澄清关键取舍，直到双方达成共识。用户要求推敲方案、进行 grilling 或说「grill me」时使用。已有 Workline 活动目录并要求澄清 PRD 时，使用 workline-grill。
+description: 通过逐轮追问审视方案、设计或计划，按决策依赖澄清关键取舍，直到双方达成共识。用户要求推敲方案、进行 grilling 或说「grill me」时使用。仅当已安装 workline-grill 且存在对应 Workline 活动目录并要求澄清 PRD 时，转用 workline-grill。
 ---
 
 先读取用户给出的方案和材料，找出会改变后续决策的未决问题。能从代码、配置或文档查证的事实先自行核实，把需要用户决定的取舍留给用户。

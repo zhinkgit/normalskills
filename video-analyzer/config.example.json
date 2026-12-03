@@ -1,0 +1,5 @@
+{
+  "video-analyzer": {
+    "ffmpeg_path": "C:/ffmpeg/bin/ffmpeg.exe"
+  }
+}

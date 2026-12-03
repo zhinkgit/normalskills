@@ -1,84 +1,164 @@
 #!/usr/bin/env python3
 """
-视频帧提取工具 - 为 Claude 视觉分析准备连续帧图像
+视频帧提取工具 - 为具备视觉能力的 Agent 准备带采样时间戳的连续帧图像
 """
 
-import sys
+import argparse
 import json
+import os
+import re
 import shutil
 import subprocess
-import re
-from pathlib import Path
+import sys
+import tempfile
 from datetime import datetime
+from pathlib import Path
 
-SKILL_DIR = Path(__file__).parent.parent
-CONFIG_PATH = SKILL_DIR / "config.json"
-
-
-def load_config():
-    if CONFIG_PATH.exists():
-        with open(CONFIG_PATH, encoding="utf-8") as f:
-            return json.load(f)
-    return {}
+SKILL_NAME = "video-analyzer"
+DEFAULT_CONFIG_PATH = Path.home() / ".normalskills" / "config.json"
+FLAT_VIDEO_KEYS = {"ffmpeg_path"}
 
 
-def save_config(config):
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(config, f, ensure_ascii=False, indent=2)
+def _load_json_no_dupes(path):
+    def _reject_dupes(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                sys.exit(f"[ERROR] 配置文件存在重复键 {key!r}：{path}")
+            obj[key] = value
+        return obj
+
+    try:
+        raw = path.read_text(encoding="utf-8-sig")
+    except OSError as e:
+        sys.exit(f"[ERROR] 无法读取配置文件 {path}：{e}")
+    try:
+        data = json.loads(raw, object_pairs_hook=_reject_dupes)
+    except json.JSONDecodeError as e:
+        sys.exit(f"[ERROR] 配置文件 JSON 格式错误（{path}）：{e}")
+    if not isinstance(data, dict):
+        sys.exit(f"[ERROR] 配置文件顶层必须是 JSON 对象：{path}")
+    return data
 
 
-def get_ffmpeg(config):
-    stored = config.get("ffmpeg_path", "")
-    if stored and (Path(stored).is_file() or shutil.which(stored)):
-        return stored
-    if stored:
-        print(f"[WARN] config.json 中的 ffmpeg 路径无效: {stored}，重新搜索...")
+def resolve_config_path(cli_config=None):
+    if cli_config:
+        return Path(cli_config).expanduser(), "cli"
+    env_path = os.environ.get("NORMALSKILLS_CONFIG", "").strip()
+    if env_path:
+        return Path(env_path).expanduser(), "env"
+    return DEFAULT_CONFIG_PATH, "default"
+
+
+def load_config(cli_config=None):
+    config_path, source = resolve_config_path(cli_config)
+    if not config_path.is_file():
+        if source in ("cli", "env"):
+            sys.exit(f"[ERROR] 显式指定的配置文件不存在（来源 {source}）：{config_path}")
+        return {}, None
+
+    data = _load_json_no_dupes(config_path)
+    if SKILL_NAME in data:
+        section = data[SKILL_NAME]
+        if not isinstance(section, dict):
+            sys.exit(f"[ERROR] 配置文件 {config_path} 中的 \"{SKILL_NAME}\" 段必须是对象")
+        return dict(section), config_path
+    if source == "cli" and any(k in data for k in FLAT_VIDEO_KEYS):
+        return dict(data), config_path
+    return {}, config_path
+
+
+def _resolve_explicit_executable(value, source_label, base_dir=None):
+    if not isinstance(value, str):
+        sys.exit(f"[ERROR] {source_label} 必须是字符串：{value!r}")
+    raw = value.strip()
+    if not raw:
+        return None
+    if re.match(r"^[A-Za-z]:(?![\\/])", raw):
+        sys.exit(f"[ERROR] {source_label} 包含歧义的 Windows 盘符相对路径：{raw}")
+
+    has_sep = ("/" in raw) or ("\\" in raw) or raw.startswith("~")
+    if has_sep:
+        p = Path(raw).expanduser()
+        if not p.is_absolute() and base_dir is not None:
+            p = (base_dir / p).resolve()
+        if p.is_file():
+            return str(p)
+        sys.exit(f"[ERROR] {source_label} 指向的 ffmpeg 文件不存在或不可用：{raw}（解析路径：{p}）")
+
+    found = shutil.which(raw)
+    if found:
+        return found
+    sys.exit(f"[ERROR] {source_label} 指定的命令在 PATH 中不可用：{raw}")
+
+
+def resolve_ffmpeg(config, config_path=None, cli_ffmpeg=None):
+    explicit_candidates = [
+        ("参数 --ffmpeg", cli_ffmpeg, None),
+        ("环境变量 VIDEO_ANALYZER_FFMPEG", os.environ.get("VIDEO_ANALYZER_FFMPEG", ""), None),
+        ("环境变量 FFMPEG_PATH", os.environ.get("FFMPEG_PATH", ""), None),
+    ]
+    if "ffmpeg_path" in config and config["ffmpeg_path"] not in (None, ""):
+        label = f"配置文件 {config_path} 的 {SKILL_NAME}.ffmpeg_path" if config_path else f"配置项 {SKILL_NAME}.ffmpeg_path"
+        explicit_candidates.append((label, config["ffmpeg_path"], config_path.parent if config_path else None))
+
+    for source_label, value, base_dir in explicit_candidates:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            continue
+        return _resolve_explicit_executable(value, source_label, base_dir=base_dir)
 
     found = shutil.which("ffmpeg")
     if found:
-        config["ffmpeg_path"] = found
-        save_config(config)
-        print(f"[INFO] 找到 ffmpeg: {found}，已写入 config.json")
         return found
 
-    print("未找到 ffmpeg，请输入完整路径（例如 C:/ffmpeg/bin/ffmpeg.exe）：")
-    path = input().strip().strip("\"'")
-    p = Path(path)
-    if p.is_file():
-        config["ffmpeg_path"] = str(p)
-        save_config(config)
-        return str(p)
-    sys.exit("[ERROR] 无效的 ffmpeg 路径")
+    sys.exit(
+        "[ERROR] 未找到 ffmpeg。请先安装 ffmpeg 并加入 PATH，"
+        "或通过 --ffmpeg / 环境变量 FFMPEG_PATH / ~/.normalskills/config.json 的 \"video-analyzer.ffmpeg_path\" 指定可执行文件路径。"
+    )
 
 
 def get_ffprobe(ffmpeg_path):
     p = Path(ffmpeg_path)
     candidate = p.parent / ("ffprobe" + p.suffix)
-    return str(candidate) if candidate.is_file() else (shutil.which("ffprobe") or "ffprobe")
+    if candidate.is_file():
+        return str(candidate)
+    return shutil.which("ffprobe") or "ffprobe"
 
 
-def get_video_info(ffprobe, video_path):
-    cmd = [ffprobe, "-v", "quiet", "-print_format", "json",
-           "-show_streams", "-show_format", str(video_path)]
+def parse_frame_rate(fps_str):
+    if not fps_str or "/" not in fps_str:
+        return 0.0
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        num, den = map(int, fps_str.split("/", 1))
+        return round(num / den, 3) if den > 0 and num > 0 else 0.0
+    except ValueError:
+        return 0.0
+
+
+def get_video_info(ffprobe, video_path, timeout=30):
+    cmd = [
+        ffprobe, "-v", "quiet", "-print_format", "json",
+        "-show_streams", "-show_format", str(video_path),
+    ]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=timeout)
         data = json.loads(r.stdout)
-        vs = next((s for s in data.get("streams", []) if s["codec_type"] == "video"), {})
+        vs = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"), {})
         fmt = data.get("format", {})
-        duration = float(fmt.get("duration", 0))
-        fps_str = vs.get("r_frame_rate", "0/1")
-        num, den = map(int, fps_str.split("/"))
-        fps = round(num / den, 3) if den else 0
+        duration = float(fmt.get("duration", 0) or 0)
+        fps = parse_frame_rate(vs.get("avg_frame_rate")) or parse_frame_rate(vs.get("r_frame_rate"))
         return {
             "duration": round(duration, 3),
-            "width": int(vs.get("width", 0)),
-            "height": int(vs.get("height", 0)),
+            "width": int(vs.get("width", 0) or 0),
+            "height": int(vs.get("height", 0) or 0),
             "fps": fps,
             "codec": vs.get("codec_name", "unknown"),
-            "size_mb": round(int(fmt.get("size", 0)) / 1024 / 1024, 2),
-            "total_frames": round(duration * fps)
+            "size_mb": round(int(fmt.get("size", 0) or 0) / 1024 / 1024, 2),
+            "total_frames": round(duration * fps) if duration > 0 and fps > 0 else 0,
         }
+    except subprocess.TimeoutExpired:
+        print(f"[WARN] ffprobe 获取视频信息超时（>{timeout}s）", file=sys.stderr)
+        return {}
     except Exception as e:
         print(f"[WARN] 获取视频信息失败: {e}", file=sys.stderr)
         return {}
@@ -87,14 +167,16 @@ def get_video_info(ffprobe, video_path):
 def calc_extract_fps(duration, original_fps, max_frames):
     """
     根据视频时长和最大帧数计算合适的提取帧率。
-    - 短视频（<10s）尽量高帧率，保留细节
-    - 长视频自动降低，控制总帧数
+    不再强行设 0.5fps 下限，确保长视频也不会突破 max_frames 预算。
     """
     if duration <= 0:
         return 1.0
+    if max_frames <= 0:
+        return round(original_fps, 4) if original_fps > 0 else 1.0
     target = max_frames / duration
-    # 不超过原始帧率，最低 0.5fps
-    return round(max(0.5, min(target, original_fps)), 4)
+    if original_fps > 0:
+        target = min(target, original_fps)
+    return round(max(1e-4, target), 4)
 
 
 def fmt_time(seconds):
@@ -106,105 +188,171 @@ def fmt_time(seconds):
     return f"{h:02d}:{m:02d}:{s:06.3f}"
 
 
-def extract_frames(ffmpeg, video_path, output_dir, fps):
-    """提取帧并解析时间戳，返回帧列表。"""
-    frames_dir = output_dir / "frames"
-    frames_dir.mkdir(exist_ok=True)
+def extract_frames(ffmpeg, video_path, output_dir, fps, max_frames, timeout=180):
+    """在独立临时目录提帧，校验 ffmpeg 返回码与产物后再替换发布到 frames/。"""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.mkdtemp(prefix="frames_tmp_", dir=str(output_dir)))
+    try:
+        cmd = [
+            ffmpeg, "-hide_banner", "-i", str(video_path),
+            "-vf", f"fps={fps:.4f},showinfo",
+        ]
+        if max_frames > 0:
+            cmd += ["-frames:v", str(max_frames)]
+        cmd += [
+            "-q:v", "2",
+            str(tmp_dir / "frame_%04d.jpg"),
+            "-y",
+        ]
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            sys.exit(f"[ERROR] ffmpeg 提帧超时（>{timeout}s），请增大 --timeout 或降低 --fps / --max-frames")
 
-    cmd = [
-        ffmpeg, "-i", str(video_path),
-        "-vf", f"fps={fps:.4f},showinfo",
-        "-q:v", "2",
-        str(frames_dir / "frame_%04d.jpg"),
-        "-y"
-    ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            err_tail = "\n".join(result.stderr.strip().splitlines()[-10:])
+            sys.exit(f"[ERROR] ffmpeg 提帧失败（退出码 {result.returncode}）：\n{err_tail}")
 
-    # 从 showinfo 解析精确时间戳
-    timestamps = []
-    for line in result.stderr.split("\n"):
-        if "pts_time" in line and "showinfo" in line:
-            m = re.search(r"pts_time:([\d.]+)", line)
-            if m:
-                timestamps.append(float(m.group(1)))
+        timestamps = []
+        for line in result.stderr.splitlines():
+            if "pts_time" in line and "showinfo" in line:
+                m = re.search(r"pts_time:([\d.]+)", line)
+                if m:
+                    timestamps.append(float(m.group(1)))
 
-    frame_files = sorted(frames_dir.glob("frame_*.jpg"))
-    frames = []
-    for i, f in enumerate(frame_files):
-        ts = timestamps[i] if i < len(timestamps) else i / fps
-        frames.append({
-            "index": i + 1,
-            "file": str(f),
-            "timestamp": round(ts, 3),
-            "timestamp_str": fmt_time(ts)
-        })
-    return frames
+        extracted_files = sorted(tmp_dir.glob("frame_*.jpg"))
+        if not extracted_files:
+            sys.exit("[ERROR] ffmpeg 未生成任何帧图像，请检查视频流或提取参数")
+
+        frames_dir = output_dir / "frames"
+        if frames_dir.exists():
+            shutil.rmtree(frames_dir)
+        tmp_dir.rename(frames_dir)
+        tmp_dir = None
+
+        final_files = sorted(frames_dir.glob("frame_*.jpg"))
+        if len(timestamps) != len(final_files):
+            print(
+                f"[WARN] showinfo 时间戳数量（{len(timestamps)}）与生成帧数（{len(final_files)}）不一致，"
+                "缺失项将按采样帧率估算",
+                file=sys.stderr,
+            )
+
+        frames = []
+        for i, f in enumerate(final_files):
+            ts = timestamps[i] if i < len(timestamps) else i / fps
+            frames.append({
+                "index": i + 1,
+                "file": str(f),
+                "timestamp": round(ts, 3),
+                "timestamp_str": fmt_time(ts),
+                "timestamp_estimated": i >= len(timestamps),
+            })
+        return frames
+    finally:
+        if tmp_dir is not None and tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def positive_float(value):
+    try:
+        num = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"无效的帧率值: {value}")
+    if num <= 0:
+        raise argparse.ArgumentTypeError("帧率必须大于 0")
+    return num
+
+
+def non_negative_int(value):
+    try:
+        num = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"无效的整数值: {value}")
+    if num < 0:
+        raise argparse.ArgumentTypeError("数值不能为负")
+    return num
+
+
+def positive_int(value):
+    try:
+        num = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"无效的整数值: {value}")
+    if num <= 0:
+        raise argparse.ArgumentTypeError("数值必须大于 0")
+    return num
 
 
 def main():
-    if len(sys.argv) < 2:
-        print("用法: python extract.py <视频路径> [--fps N] [--max-frames N]")
-        print("  --fps N        强制指定提取帧率（覆盖自动计算）")
-        print("  --max-frames N 最多提取帧数，默认 60")
-        sys.exit(1)
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
 
-    video_path = Path(sys.argv[1])
-    if not video_path.exists():
+    parser = argparse.ArgumentParser(description="视频帧提取工具（供视觉分析使用）")
+    parser.add_argument("video", help="视频文件路径")
+    parser.add_argument("--fps", type=positive_float, default=None, help="强制指定提取帧率（>0，覆盖自动计算）")
+    parser.add_argument("--max-frames", type=non_negative_int, default=60, help="最多提取帧数（默认 60；设为 0 表示不限制）")
+    parser.add_argument("--ffmpeg", default=None, help="显式指定 ffmpeg 可执行文件路径")
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="显式指定配置文件路径（覆盖 NORMALSKILLS_CONFIG 与 ~/.normalskills/config.json；兼容分段与旧平面格式）",
+    )
+    parser.add_argument("--timeout", type=positive_int, default=180, help="ffmpeg 提帧超时时间（秒），默认 180")
+    args = parser.parse_args()
+
+    video_path = Path(args.video)
+    if not video_path.is_file():
         sys.exit(f"[ERROR] 文件不存在: {video_path}")
 
-    # 解析可选参数
-    fps_override = None
-    max_frames = 60
-    i = 2
-    while i < len(sys.argv):
-        if sys.argv[i] == "--fps" and i + 1 < len(sys.argv):
-            fps_override = float(sys.argv[i + 1])
-            i += 2
-        elif sys.argv[i] == "--max-frames" and i + 1 < len(sys.argv):
-            max_frames = int(sys.argv[i + 1])
-            i += 2
-        else:
-            i += 1
-
-    config = load_config()
-    ffmpeg = get_ffmpeg(config)
+    config, config_path = load_config(cli_config=args.config)
+    ffmpeg = resolve_ffmpeg(config, config_path=config_path, cli_ffmpeg=args.ffmpeg)
     ffprobe = get_ffprobe(ffmpeg)
 
     output_dir = video_path.parent / "video-analyzer" / video_path.stem
-    output_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"[INFO] 视频: {video_path.name}")
     video_info = get_video_info(ffprobe, video_path)
     if video_info:
-        print(f"[INFO] {video_info['width']}x{video_info['height']}  "
-              f"{video_info['fps']}fps  "
-              f"时长={fmt_time(video_info['duration'])}  "
-              f"总帧≈{video_info['total_frames']}")
+        print(
+            f"[INFO] {video_info['width']}x{video_info['height']}  "
+            f"{video_info['fps']}fps  "
+            f"时长={fmt_time(video_info['duration'])}  "
+            f"总帧≈{video_info['total_frames']}"
+        )
 
-    duration = video_info.get("duration", 10)
-    orig_fps = video_info.get("fps", 30)
-    fps = fps_override or calc_extract_fps(duration, orig_fps, max_frames)
-    est = max(1, round(duration * fps))
-    print(f"[INFO] 提取帧率: {fps}fps  预计: {est} 张  输出: {output_dir}")
+    duration = video_info.get("duration", 0)
+    orig_fps = video_info.get("fps", 0)
+    fps = args.fps or calc_extract_fps(duration, orig_fps, args.max_frames)
+    est = max(1, round(duration * fps)) if duration > 0 else args.max_frames
+    if args.max_frames > 0 and duration > 0 and est > args.max_frames:
+        print(
+            f"[WARN] 按 {fps}fps 预计产生约 {est} 帧，已受 --max-frames {args.max_frames} 截断；"
+            "如需覆盖整段视频请增大 --max-frames 或设为 0",
+            file=sys.stderr,
+        )
+        est = args.max_frames
+    print(f"[INFO] 提取帧率: {fps}fps  上限: {args.max_frames or '无限制'}  预计: {est} 张  输出: {output_dir}")
 
-    frames = extract_frames(ffmpeg, video_path, output_dir, fps)
+    frames = extract_frames(ffmpeg, video_path, output_dir, fps, args.max_frames, timeout=args.timeout)
     print(f"[INFO] 提取完成: {len(frames)} 张帧")
 
     manifest = {
         "extracted_at": datetime.now().isoformat(timespec="seconds"),
         "video": {"path": str(video_path), "name": video_path.name, **video_info},
         "extract_fps": fps,
+        "max_frames": args.max_frames,
+        "timestamp_mode": "resampled_fps_showinfo",
         "output_dir": str(output_dir),
         "frame_count": len(frames),
-        "frames": frames
+        "frames": frames,
     }
     manifest_path = output_dir / "frames_manifest.json"
     with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
 
-    # 输出供 Claude 直接使用的列表
     print(f"\nMANIFEST={manifest_path}")
-    print("\n帧列表（index | 时间戳 | 文件路径）：")
+    print("\n帧列表（index | 采样时间戳 | 文件路径）：")
     for fr in frames:
         print(f"  {fr['index']:4d} | {fr['timestamp_str']} | {fr['file']}")
 
