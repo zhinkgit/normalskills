@@ -205,7 +205,7 @@ _UNREADABLE = object()
 def _same_path(a, b):
     try:
         return Path(a).resolve() == Path(b).resolve()
-    except OSError:
+    except (OSError, ValueError):
         return str(a) == str(b)
 
 
@@ -243,7 +243,7 @@ def is_managed_frame_dir(candidate, output_dir):
         resolved_out = output_dir.resolve()
         resolved_cand = candidate.resolve()
         return resolved_cand.parent == resolved_out and candidate.parent.resolve() == resolved_out
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 
@@ -403,17 +403,21 @@ def main():
     manifest_path = output_dir / "frames_manifest.json"
     previous_dir = read_manifest_frames_dir(manifest_path)
     run_dir = None
+    mkdir_confirmed = False
     tmp_manifest = None
     replace_attempted = False
     published = False
 
     try:
         for _ in range(8):
-            run_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
+            run_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:12]}"
             candidate = output_dir / f"frames_{run_id}"
+            if candidate.exists():
+                continue
             run_dir = candidate
             try:
                 candidate.mkdir(exist_ok=False)
+                mkdir_confirmed = True
                 break
             except FileExistsError:
                 run_dir = None
@@ -447,7 +451,12 @@ def main():
         if tmp_manifest is not None and tmp_manifest.exists():
             tmp_manifest.unlink(missing_ok=True)
         if run_dir is not None and run_dir.exists() and not published:
-            if not replace_attempted or not should_keep_published_dir(manifest_path, run_dir):
+            if not mkdir_confirmed:
+                try:
+                    run_dir.rmdir()
+                except OSError:
+                    pass
+            elif not replace_attempted or not should_keep_published_dir(manifest_path, run_dir):
                 shutil.rmtree(run_dir, ignore_errors=True)
 
     cleanup_previous_frame_dir(previous_dir, run_dir, output_dir, manifest_path)
