@@ -10,9 +10,9 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
-import tempfile
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -222,8 +222,29 @@ def read_manifest_frames_dir(manifest_path):
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
         active = data.get("frames_dir")
         return Path(active) if isinstance(active, str) and active else None
-    except (OSError, json.JSONDecodeError, AttributeError):
+    except (OSError, UnicodeError, json.JSONDecodeError, AttributeError):
         return _UNREADABLE
+
+
+def is_managed_frame_dir(candidate, output_dir):
+    """严格校验待清理目录必须是 output_dir 下非符号链接/非重解析点的直接子目录且名称以 frames 开头。"""
+    if not isinstance(candidate, Path):
+        return False
+    if candidate.name != "frames" and not candidate.name.startswith("frames_"):
+        return False
+    try:
+        st = candidate.lstat()
+        if stat.S_ISLNK(st.st_mode) or (
+            getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        ):
+            return False
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+        resolved_out = output_dir.resolve()
+        resolved_cand = candidate.resolve()
+        return resolved_cand.parent == resolved_out and candidate.parent.resolve() == resolved_out
+    except OSError:
+        return False
 
 
 def should_keep_published_dir(manifest_path, target_dir):
@@ -234,11 +255,11 @@ def should_keep_published_dir(manifest_path, target_dir):
     return active is not None and _same_path(active, target_dir)
 
 
-def cleanup_previous_frame_dir(previous_dir, keep_dir, manifest_path):
-    """仅清理本次发布前清单指向的上一版目录（不扫描并发运行中的未发布目录）；fail-closed。"""
-    if not isinstance(previous_dir, Path):
+def cleanup_previous_frame_dir(previous_dir, keep_dir, output_dir, manifest_path):
+    """仅清理 output_dir 内的上一版已发布帧目录（拒绝越界与符号链接，不碰并发运行中目录）；fail-closed。"""
+    if not is_managed_frame_dir(previous_dir, output_dir):
         return
-    if _same_path(previous_dir, keep_dir) or not previous_dir.is_dir():
+    if _same_path(previous_dir, keep_dir):
         return
     if should_keep_published_dir(manifest_path, previous_dir):
         return
@@ -381,14 +402,23 @@ def main():
     output_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = output_dir / "frames_manifest.json"
     previous_dir = read_manifest_frames_dir(manifest_path)
-    run_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
     run_dir = None
     tmp_manifest = None
     replace_attempted = False
     published = False
 
     try:
-        run_dir = Path(tempfile.mkdtemp(prefix=f"frames_{run_id}_", dir=str(output_dir)))
+        for _ in range(8):
+            run_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
+            candidate = output_dir / f"frames_{run_id}"
+            run_dir = candidate
+            try:
+                candidate.mkdir(exist_ok=False)
+                break
+            except FileExistsError:
+                run_dir = None
+        else:
+            sys.exit(f"[ERROR] 无法在 {output_dir} 下创建唯一提帧目录")
         tmp_manifest = output_dir / f".frames_manifest.{uuid.uuid4().hex[:8]}.tmp"
 
         frames = extract_frames(ffmpeg, video_path, run_dir, fps, args.max_frames, timeout=args.timeout)
@@ -420,7 +450,7 @@ def main():
             if not replace_attempted or not should_keep_published_dir(manifest_path, run_dir):
                 shutil.rmtree(run_dir, ignore_errors=True)
 
-    cleanup_previous_frame_dir(previous_dir, run_dir, manifest_path)
+    cleanup_previous_frame_dir(previous_dir, run_dir, output_dir, manifest_path)
 
     print(f"\nMANIFEST={manifest_path}")
     print("\n帧列表（index | 采样时间戳 | 文件路径）：")
