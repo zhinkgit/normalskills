@@ -1,0 +1,12 @@
+{
+  "anki": {
+    "anki_url": "http://127.0.0.1:8765",
+    "root_deck": "学习",
+    "sub_decks": ["主题A", "主题B"],
+    "basic_model": "笔记问答",
+    "cloze_model": "笔记填空",
+    "draft_dir": "D:/Notes/卡片草稿",
+    "weak_dir": "D:/Notes/弱项分析",
+    "auto_sync": true
+  }
+}

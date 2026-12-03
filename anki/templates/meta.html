@@ -1,0 +1,14 @@
+<div class="meta" data-tags="{{Tags}}"><span class="deck">{{Subdeck}}</span></div>
+<script>
+  document.querySelectorAll(".meta[data-tags]").forEach(function (meta) {
+    var deck = meta.querySelector(".deck").textContent.trim().toLowerCase();
+    meta.dataset.tags.split(" ").forEach(function (tag) {
+      if (!tag || tag === "obsidian" || tag.toLowerCase() === deck) return;
+      var chip = document.createElement("span");
+      chip.className = "tag";
+      chip.textContent = tag.replace(/_/g, " ");
+      meta.appendChild(chip);
+    });
+    meta.removeAttribute("data-tags");
+  });
+</script>
