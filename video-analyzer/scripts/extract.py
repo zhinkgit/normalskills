@@ -199,6 +199,9 @@ def format_fps_filter(fps):
     return text
 
 
+_UNREADABLE = object()
+
+
 def _same_path(a, b):
     try:
         return Path(a).resolve() == Path(b).resolve()
@@ -206,41 +209,40 @@ def _same_path(a, b):
         return str(a) == str(b)
 
 
-def manifest_active_frames_dir(manifest_path):
-    """读取当前已发布清单指向的帧目录；读取失败或不存在返回 None。"""
-    if not manifest_path.is_file():
-        return None
+def read_manifest_frames_dir(manifest_path):
+    """
+    读取当前已发布清单指向的帧目录：
+    - 清单不存在：返回 None
+    - 读取或解析失败（fail-closed）：返回 _UNREADABLE
+    - 正常读取：返回 Path 或 None（无 frames_dir 字段）
+    """
     try:
+        if not manifest_path.exists():
+            return None
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
         active = data.get("frames_dir")
         return Path(active) if isinstance(active, str) and active else None
     except (OSError, json.JSONDecodeError, AttributeError):
-        return None
+        return _UNREADABLE
 
 
-def manifest_references_dir(manifest_path, target_dir):
-    active = manifest_active_frames_dir(manifest_path)
+def should_keep_published_dir(manifest_path, target_dir):
+    """fail-closed 判断：清单指向 target_dir 或无法确认（读取失败）时返回 True（不删除）。"""
+    active = read_manifest_frames_dir(manifest_path)
+    if active is _UNREADABLE:
+        return True
     return active is not None and _same_path(active, target_dir)
 
 
-def list_frame_dirs(output_dir):
-    if not output_dir.is_dir():
-        return set()
-    return {
-        child
-        for child in output_dir.iterdir()
-        if child.is_dir() and (child.name == "frames" or child.name.startswith("frames_"))
-    }
-
-
-def cleanup_old_frame_dirs(candidates, keep_dir, manifest_path):
-    """仅清理本次运行前已存在、且既非本次目录也未被当前清单引用的旧帧目录。"""
-    for candidate in candidates:
-        if _same_path(candidate, keep_dir) or not candidate.is_dir():
-            continue
-        if manifest_references_dir(manifest_path, candidate):
-            continue
-        shutil.rmtree(candidate, ignore_errors=True)
+def cleanup_previous_frame_dir(previous_dir, keep_dir, manifest_path):
+    """仅清理本次发布前清单指向的上一版目录（不扫描并发运行中的未发布目录）；fail-closed。"""
+    if not isinstance(previous_dir, Path):
+        return
+    if _same_path(previous_dir, keep_dir) or not previous_dir.is_dir():
+        return
+    if should_keep_published_dir(manifest_path, previous_dir):
+        return
+    shutil.rmtree(previous_dir, ignore_errors=True)
 
 
 def extract_frames(ffmpeg, video_path, run_dir, fps, max_frames, timeout=180):
@@ -378,12 +380,17 @@ def main():
 
     output_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = output_dir / "frames_manifest.json"
-    pre_existing_dirs = list_frame_dirs(output_dir)
+    previous_dir = read_manifest_frames_dir(manifest_path)
     run_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
-    run_dir = Path(tempfile.mkdtemp(prefix=f"frames_{run_id}_", dir=str(output_dir)))
-    tmp_manifest = output_dir / f".frames_manifest.{uuid.uuid4().hex[:8]}.tmp"
+    run_dir = None
+    tmp_manifest = None
+    replace_attempted = False
+    published = False
 
     try:
+        run_dir = Path(tempfile.mkdtemp(prefix=f"frames_{run_id}_", dir=str(output_dir)))
+        tmp_manifest = output_dir / f".frames_manifest.{uuid.uuid4().hex[:8]}.tmp"
+
         frames = extract_frames(ffmpeg, video_path, run_dir, fps, args.max_frames, timeout=args.timeout)
         print(f"[INFO] 提取完成: {len(frames)} 张帧")
 
@@ -401,17 +408,19 @@ def main():
         try:
             with open(tmp_manifest, "w", encoding="utf-8") as f:
                 json.dump(manifest, f, ensure_ascii=False, indent=2)
+            replace_attempted = True
             os.replace(tmp_manifest, manifest_path)
+            published = True
         except OSError as e:
             sys.exit(f"[ERROR] 原子发布清单 {manifest_path} 失败，已保留上一版清单与帧目录：{e}")
     finally:
-        if tmp_manifest.exists():
+        if tmp_manifest is not None and tmp_manifest.exists():
             tmp_manifest.unlink(missing_ok=True)
-        # 以实际落盘的 frames_manifest.json 为准：仅当本次目录未被当前清单引用时才清理
-        if run_dir.exists() and not manifest_references_dir(manifest_path, run_dir):
-            shutil.rmtree(run_dir, ignore_errors=True)
+        if run_dir is not None and run_dir.exists() and not published:
+            if not replace_attempted or not should_keep_published_dir(manifest_path, run_dir):
+                shutil.rmtree(run_dir, ignore_errors=True)
 
-    cleanup_old_frame_dirs(pre_existing_dirs, run_dir, manifest_path)
+    cleanup_previous_frame_dir(previous_dir, run_dir, manifest_path)
 
     print(f"\nMANIFEST={manifest_path}")
     print("\n帧列表（index | 采样时间戳 | 文件路径）：")
