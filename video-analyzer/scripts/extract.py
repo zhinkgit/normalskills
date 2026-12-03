@@ -179,7 +179,7 @@ def calc_extract_fps(duration, original_fps, max_frames):
     target = max_frames / duration
     if original_fps > 0:
         target = min(target, original_fps)
-    return round(max(1e-4, target), 4)
+    return round(max(1e-6, target), 6)
 
 
 def fmt_time(seconds):
@@ -192,12 +192,11 @@ def fmt_time(seconds):
 
 
 def format_fps_filter(fps):
-    formatted = f"{fps:.10f}".rstrip("0").rstrip(".")
-    return formatted if formatted and formatted != "0" else "0.000001"
+    return f"{fps:.10f}".rstrip("0").rstrip(".")
 
 
 def publish_frames_dir(tmp_dir, frames_dir):
-    """带回滚保护替换 frames/：先将旧目录移至备份，再发布新目录，失败时恢复旧目录。"""
+    """带回滚保护替换 frames/：先将旧目录移至备份，再发布新目录，任意异常或中断均恢复旧目录。"""
     backup_dir = None
     if frames_dir.exists():
         backup_dir = frames_dir.parent / f"frames_bak_{uuid.uuid4().hex[:8]}"
@@ -207,15 +206,17 @@ def publish_frames_dir(tmp_dir, frames_dir):
             sys.exit(f"[ERROR] 无法备份旧帧目录 {frames_dir}（可能正被占用），已保留原目录：{e}")
     try:
         tmp_dir.rename(frames_dir)
-    except OSError as e:
-        if backup_dir is not None and backup_dir.exists():
+    except BaseException as exc:
+        if backup_dir is not None and backup_dir.exists() and not frames_dir.exists():
             try:
                 backup_dir.rename(frames_dir)
             except OSError as restore_err:
                 sys.exit(
-                    f"[ERROR] 发布新帧目录失败（{e}），且恢复旧目录失败（{restore_err}）；旧帧备份位于：{backup_dir}"
+                    f"[ERROR] 发布新帧目录失败（{exc}），且恢复旧目录失败（{restore_err}）；旧帧备份位于：{backup_dir}"
                 )
-        sys.exit(f"[ERROR] 发布新帧目录失败，已恢复旧帧目录：{e}")
+        if isinstance(exc, OSError):
+            sys.exit(f"[ERROR] 发布新帧目录失败，已恢复旧帧目录：{exc}")
+        raise
     if backup_dir is not None and backup_dir.exists():
         shutil.rmtree(backup_dir, ignore_errors=True)
 
@@ -289,8 +290,8 @@ def positive_float(value):
         num = float(value)
     except ValueError:
         raise argparse.ArgumentTypeError(f"无效的帧率值: {value}")
-    if not math.isfinite(num) or num <= 0:
-        raise argparse.ArgumentTypeError("帧率必须是大于 0 的有限数值")
+    if not math.isfinite(num) or num < 1e-6:
+        raise argparse.ArgumentTypeError("帧率必须是 >= 1e-6 的有限数值")
     return num
 
 
@@ -378,8 +379,14 @@ def main():
         "frames": frames,
     }
     manifest_path = output_dir / "frames_manifest.json"
-    with open(manifest_path, "w", encoding="utf-8") as f:
-        json.dump(manifest, f, ensure_ascii=False, indent=2)
+    tmp_manifest = output_dir / f".frames_manifest.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp_manifest, "w", encoding="utf-8") as f:
+            json.dump(manifest, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_manifest, manifest_path)
+    finally:
+        if tmp_manifest.exists():
+            tmp_manifest.unlink(missing_ok=True)
 
     print(f"\nMANIFEST={manifest_path}")
     print("\n帧列表（index | 采样时间戳 | 文件路径）：")

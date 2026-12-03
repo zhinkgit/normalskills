@@ -27,7 +27,7 @@ FLAT_ANKI_KEYS = set(REQUIRED_CONFIG_KEYS) | {"draft_dir", "weak_dir", "auto_syn
 FRONTMATTER_RE = re.compile(r"\A(?:\ufeff)?---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.S)
 CARD_HEADING_RE = re.compile(r"^##\s+(.+?)\s*$")
 FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
-INLINE_TOKEN_RE = re.compile(r"(?P<ticks>`+)(?P<code>.+?)(?P=ticks)|\*\*(?P<bold>[^*]+)\*\*")
+BOLD_RE = re.compile(r"\*\*([^*]+)\*\*")
 TEMPLATE_FIELD_RE = re.compile(r"\{\{(cloze:)?(FIELD0|FIELD1)\}\}")
 CLOZE_MARK = "{{c"
 
@@ -95,6 +95,10 @@ def load_config(cli_config=None):
         raise AnkiError(f"配置文件 {config_path} 的 \"{SKILL_NAME}\" 段缺少必填字段：{', '.join(missing)}")
     if not isinstance(config["sub_decks"], list):
         raise AnkiError(f"配置文件 {config_path} 的 \"{SKILL_NAME}.sub_decks\" 必须是数组")
+    if config["basic_model"] == config["cloze_model"]:
+        raise AnkiError(
+            f"配置文件 {config_path} 的 \"{SKILL_NAME}.basic_model\" 与 \"cloze_model\" 不能相同（当前均为 {config['basic_model']!r}）"
+        )
 
     config["_config_path"] = str(config_path)
     config["_config_source"] = source
@@ -233,16 +237,51 @@ def mark_pushed(path, text):
 
 def inline_html(text):
     escaped = html.escape(text, quote=False)
+    out = []
+    pos = 0
+    length = len(escaped)
 
-    def _replace(match):
-        code = match.group("code")
-        if code is not None:
+    while pos < length:
+        tick_start = escaped.find("`", pos)
+        if tick_start == -1:
+            out.append(BOLD_RE.sub(r"<b>\1</b>", escaped[pos:]))
+            break
+
+        if tick_start > pos:
+            out.append(BOLD_RE.sub(r"<b>\1</b>", escaped[pos:tick_start]))
+
+        tick_end = tick_start
+        while tick_end < length and escaped[tick_end] == "`":
+            tick_end += 1
+        n_ticks = tick_end - tick_start
+
+        # 按 CommonMark 规则寻找下一段长度恰好等于 n_ticks 的反引号分隔符
+        search = tick_end
+        close_start = -1
+        while search < length:
+            idx = escaped.find("`", search)
+            if idx == -1:
+                break
+            run_end = idx
+            while run_end < length and escaped[run_end] == "`":
+                run_end += 1
+            if run_end - idx == n_ticks:
+                close_start = idx
+                close_end = run_end
+                break
+            search = run_end
+
+        if close_start == -1:
+            out.append(escaped[tick_start:tick_end])
+            pos = tick_end
+        else:
+            code = escaped[tick_end:close_start]
             if len(code) >= 2 and code.startswith(" ") and code.endswith(" ") and code.strip():
                 code = code[1:-1]
-            return f"<code>{code}</code>"
-        return f"<b>{match.group('bold')}</b>"
+            out.append(f"<code>{code}</code>")
+            pos = close_end
 
-    return INLINE_TOKEN_RE.sub(_replace, escaped)
+    return "".join(out)
 
 
 def markdown_to_html(text):
@@ -368,6 +407,8 @@ def validate_existing_model(config, kind, name):
 
 
 def cmd_setup(config, args):
+    if config["basic_model"] == config["cloze_model"]:
+        raise AnkiError(f"basic_model 与 cloze_model 不能相同（当前均为 {config['basic_model']!r}）")
     css = (TEMPLATES_DIR / "card.css").read_text(encoding="utf-8")
     existing = invoke(config, "modelNames")
 
